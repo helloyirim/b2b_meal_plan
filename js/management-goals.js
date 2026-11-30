@@ -93,6 +93,32 @@ function createManagementGoalsElement(tagName, className = "", text = null) {
   return element;
 }
 
+function populateManagementGoalsYearSelect(yearSelect, selectedYear, availableYears) {
+  if (!yearSelect) return;
+  const years = [...new Set(
+    [...availableYears, selectedYear]
+      .map(Number)
+      .filter((year) => Number.isInteger(year)),
+  )].sort((a, b) => b - a);
+
+  yearSelect.replaceChildren();
+  years.forEach((year) => {
+    const option = document.createElement("option");
+    option.value = String(year);
+    option.textContent = `${year}년${year === managementGoalsActiveYear ? " (기본)" : ""}`;
+    yearSelect.appendChild(option);
+  });
+  yearSelect.value = String(selectedYear);
+}
+
+function updateManagementGoalsMainYearSelect(selectedYear, availableYears = managementGoalsYearsCache) {
+  populateManagementGoalsYearSelect(
+    document.getElementById("managementGoalsMainYearSelect"),
+    selectedYear,
+    availableYears,
+  );
+}
+
 function appendManagementGoalsMeta(container, label, value) {
   if (typeof value !== "string" || !value) return;
   const row = createManagementGoalsElement("div", "management-goals-meta-row");
@@ -266,18 +292,7 @@ function renderManagementGoals(goal, availableYears = managementGoalsYearsCache)
   const yearSelect = document.createElement("select");
   yearSelect.id = "managementGoalsMainYearSelect";
   yearSelect.setAttribute("aria-label", "경영목표 조회 연도");
-  const years = [...new Set(
-    [...availableYears, normalizedGoal.year]
-      .map(Number)
-      .filter((year) => Number.isInteger(year)),
-  )].sort((a, b) => b - a);
-  years.forEach((year) => {
-    const option = document.createElement("option");
-    option.value = String(year);
-    option.textContent = `${year}년${year === managementGoalsActiveYear ? " (기본)" : ""}`;
-    yearSelect.appendChild(option);
-  });
-  yearSelect.value = String(normalizedGoal.year);
+  populateManagementGoalsYearSelect(yearSelect, normalizedGoal.year, availableYears);
   yearSelect.addEventListener("change", () => {
     const year = Number(yearSelect.value);
     if (Number.isInteger(year)) {
@@ -342,7 +357,7 @@ async function loadActiveManagementGoal() {
       managementGoalsYearsCache = Array.isArray(yearsResult.years)
         ? [...new Set(yearsResult.years.map(Number).filter(Number.isInteger))].sort((a, b) => b - a)
         : [result.goal.year];
-      renderManagementGoals(result.goal, managementGoalsYearsCache);
+      updateManagementGoalsMainYearSelect(result.goal.year, managementGoalsYearsCache);
     } catch (error) {
       if (requestSequence !== managementGoalsMainRequestSequence) return null;
       setManagementGoalsStatus(`연도 목록을 불러오지 못했습니다. ${getManagementGoalsErrorMessage(error)}`, "error");
