@@ -72,7 +72,7 @@ async function loadSalesReportFromServer() {
 
 
 //8. saveSalesReportToServer() 수정
-async function saveSalesReportToServer(reportData) {
+async function saveSalesReportToServer(reportData, activityType = "sales-update") {
   if (!requireMenuPermission("sales", "write")) throw new Error("FORBIDDEN");
   const productId = reportData.productId || "blackgoat_30";
   const channel = reportData.channel || "naver";
@@ -106,7 +106,9 @@ async function saveSalesReportToServer(reportData) {
 
   salesReportCache.updatedAt = new Date().toISOString();
 
-  await apiPost("/blackgoat-sales", salesReportCache);
+  await apiPost("/blackgoat-sales", salesReportCache, {
+    headers: { "X-B2B-Activity-Type": activityType },
+  });
 }
 
 
@@ -941,7 +943,7 @@ function applySalesRaw() {
     return;
   }
 
-  saveSalesReportToServer(reportData)
+  saveSalesReportToServer(reportData, "sales-raw-import")
       .then(() => {
       renderSalesReport(getVisibleSalesReport());
       closeSalesModal();
@@ -1298,7 +1300,8 @@ function saveSalesSpecialNote() {
 
       await apiPost(
         "/blackgoat-sales",
-        salesReportCache
+        salesReportCache,
+        { headers: { "X-B2B-Activity-Type": "sales-note-update" } }
       );
 
       setSalesNoteSaveStatus("저장됨", "success");
@@ -1358,7 +1361,8 @@ function saveSalesSpecialNote() {
 
       await apiPost(
         "/blackgoat-sales",
-        salesReportCache
+        salesReportCache,
+        { headers: { "X-B2B-Activity-Type": "sales-note-update" } }
       );
 
       setSalesNoteSaveStatus("저장됨", "success");

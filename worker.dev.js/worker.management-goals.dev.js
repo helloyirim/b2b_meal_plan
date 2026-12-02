@@ -31,6 +31,15 @@ const INITIAL_MENU_MIGRATION_LOCK_KEY = "menus:migration:initial-defaults:lock";
 const INITIAL_MENU_MIGRATION_STATE_KEY = "menus:migration:initial-defaults:state";
 const INITIAL_MENU_MIGRATION_BACKUP_PREFIX = "menus:migration:initial-defaults:backup:";
 const INITIAL_MENU_MIGRATION_LOCK_TTL_SECONDS = 5 * 60;
+const ACTIVITY_LOG_RETENTION_DAYS = 365;
+const ACTIVITY_LOG_PAGE_SIZE = 50;
+const ACTIVITY_LOG_MAX_PAGE_SIZE = 100;
+const ACTIVITY_LOG_TYPES = new Set([
+  "LOGIN_SUCCESS", "CREATE", "UPDATE", "DELETE", "PERMANENT_DELETE",
+  "BULK_UPDATE", "RAW_IMPORT", "NOTE_UPDATE", "SET_ACTIVE_YEAR",
+  "CREATE_ACCOUNT", "UPDATE_ACCOUNT", "DELETE_ACCOUNT", "SYSTEM_MAINTENANCE",
+]);
+const SALES_ACTIVITY_TYPES = new Set(["sales-raw-import", "sales-update", "sales-note-update"]);
 
 function createJsonResponse(data, status, corsHeaders, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -41,6 +50,193 @@ function createJsonResponse(data, status, corsHeaders, extraHeaders = {}) {
       ...extraHeaders,
     },
   });
+}
+
+function normalizeForActivityComparison(value) {
+  if (Array.isArray(value)) return value.map(normalizeForActivityComparison);
+  if (!value || typeof value !== "object") return value;
+  const ignored = new Set(["updatedAt", "savedAt", "passwordMigratedAt"]);
+  return Object.fromEntries(Object.entries(value)
+    .filter(([key]) => !ignored.has(key))
+    .map(([key, item]) => [key, normalizeForActivityComparison(item)]));
+}
+
+function valuesEqual(left, right) {
+  return JSON.stringify(normalizeForActivityComparison(left)) === JSON.stringify(normalizeForActivityComparison(right));
+}
+
+function getUserActivitySnapshot(user) {
+  if (!user) return null;
+  return {
+    id: String(user.id || ""), name: String(user.name || ""), role: String(user.role || ""),
+    active: user.active !== false,
+    menuPermissions: normalizeMenuPermissions(user.role, user.menuPermissions),
+  };
+}
+
+function getActivityRequestId(request) {
+  const supplied = String(request.headers.get("X-Request-ID") || "").trim();
+  return /^[A-Za-z0-9._:-]{8,128}$/.test(supplied) ? supplied : crypto.randomUUID();
+}
+
+function sanitizeActivityDetails(value, depth = 0) {
+  if (depth > 4 || value === undefined) return undefined;
+  if (value === null || typeof value === "boolean" || typeof value === "number") return value;
+  if (typeof value === "string") return value.slice(0, 500);
+  if (Array.isArray(value)) return value.slice(0, 50).map((item) => sanitizeActivityDetails(item, depth + 1));
+  if (typeof value !== "object") return String(value).slice(0, 500);
+  const blocked = /password|passwd|\bpw\b|hash|salt|token|session|authorization|raw/i;
+  const result = {};
+  for (const [key, item] of Object.entries(value).slice(0, 50)) {
+    if (blocked.test(key)) continue;
+    const sanitized = sanitizeActivityDetails(item, depth + 1);
+    if (sanitized !== undefined) result[key] = sanitized;
+  }
+  return result;
+}
+
+async function writeActivityLog(env, request, actor, event) {
+  if (!env.ACTIVITY_LOG_DB || !actor || !event || !ACTIVITY_LOG_TYPES.has(event.actionType)) return false;
+  const occurredAt = new Date();
+  const requestId = getActivityRequestId(request);
+  const statement = env.ACTIVITY_LOG_DB.prepare(`
+    INSERT INTO activity_logs (
+      id, occurred_at, occurred_at_ms, actor_id, actor_name, actor_role,
+      menu_key, action_type, target_type, target_id, target_name,
+      summary, details_json, request_id, source_method, source_path, schema_version
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+    ON CONFLICT(request_id) DO NOTHING
+  `).bind(
+    crypto.randomUUID(), occurredAt.toISOString(), occurredAt.getTime(), String(actor.id || ""),
+    String(actor.name || ""), String(actor.role || ""), String(event.menuKey || "system"),
+    event.actionType, String(event.targetType || "unknown"),
+    event.targetId == null ? null : String(event.targetId),
+    event.targetName == null ? null : String(event.targetName),
+    String(event.summary || "").slice(0, 500),
+    JSON.stringify(sanitizeActivityDetails(event.details || {}) || {}), requestId,
+    request.method, new URL(request.url).pathname,
+  );
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      await statement.run();
+      return true;
+    } catch (error) {
+      if (attempt === 2) {
+        console.error("ACTIVITY_LOG_WRITE_FAILED", {
+          requestId, actionType: event.actionType, menuKey: event.menuKey,
+          errorName: error?.name || "Error",
+        });
+      }
+    }
+  }
+  return false;
+}
+
+async function recordAuthenticatedActivity(env, request, event, actor = null) {
+  return writeActivityLog(env, request, actor || await authenticateSession(request, env), event);
+}
+
+function escapeCsvCell(value) {
+  let text = String(value ?? "").replace(/\0/g, "").replace(/\r\n?/g, "\n");
+  if (/^[\t\n ]*[=+\-@]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+function parseActivityDate(value, endOfDay = false) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ""))) return null;
+  const parsed = Date.parse(`${value}${endOfDay ? "T23:59:59.999+09:00" : "T00:00:00.000+09:00"}`);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function buildActivityLogQuery(url, exportAll = false) {
+  const clauses = [];
+  const bindings = [];
+  const from = parseActivityDate(url.searchParams.get("from"));
+  const to = parseActivityDate(url.searchParams.get("to"), true);
+  if (from !== null) { clauses.push("occurred_at_ms >= ?"); bindings.push(from); }
+  if (to !== null) { clauses.push("occurred_at_ms <= ?"); bindings.push(to); }
+  for (const [param, column] of [["actorId", "actor_id"], ["menuKey", "menu_key"], ["actionType", "action_type"]]) {
+    const value = String(url.searchParams.get(param) || "").trim();
+    if (value) { clauses.push(`${column} = ?`); bindings.push(value.slice(0, 100)); }
+  }
+  const cursorMs = Number(url.searchParams.get("cursorMs"));
+  const cursorId = String(url.searchParams.get("cursorId") || "");
+  if (!exportAll && Number.isFinite(cursorMs) && cursorId) {
+    clauses.push("(occurred_at_ms < ? OR (occurred_at_ms = ? AND id < ?))");
+    bindings.push(cursorMs, cursorMs, cursorId);
+  }
+  return { where: clauses.length ? `WHERE ${clauses.join(" AND ")}` : "", bindings };
+}
+
+async function handleActivityLogs(request, env, url, path, corsHeaders) {
+  const actor = await authenticateSession(request, env);
+  if (!actor) return createJsonResponse({ success: false, message: "UNAUTHORIZED" }, 401, corsHeaders);
+  if (!isAdminUser(actor)) return createJsonResponse({ success: false, message: "FORBIDDEN" }, 403, corsHeaders);
+  if (!env.ACTIVITY_LOG_DB) return createJsonResponse({ success: false, message: "ACTIVITY_LOG_DB_NOT_CONFIGURED" }, 503, corsHeaders);
+  if (request.method !== "GET") return new Response("Method Not Allowed", { status: 405, headers: corsHeaders });
+
+  if (path === "/activity-logs/options") {
+    const result = await env.ACTIVITY_LOG_DB.prepare(`
+      SELECT actor_id, actor_name, MAX(occurred_at_ms) AS last_seen
+      FROM activity_logs GROUP BY actor_id, actor_name ORDER BY last_seen DESC LIMIT 500
+    `).all();
+    return createJsonResponse({ success: true, users: result.results || [] }, 200, corsHeaders, { "Cache-Control": "no-store" });
+  }
+
+  const query = buildActivityLogQuery(url, path === "/activity-logs/export");
+  if (path === "/activity-logs/export") {
+    const result = await env.ACTIVITY_LOG_DB.prepare(`
+      SELECT occurred_at, actor_id, actor_name, menu_key, action_type,
+             target_id, target_name, summary
+      FROM activity_logs ${query.where}
+      ORDER BY occurred_at_ms DESC, id DESC LIMIT 50000
+    `).bind(...query.bindings).all();
+    const header = ["일시(UTC)", "사용자 ID", "사용자명", "메뉴", "작업 유형", "대상 ID", "대상명", "상세 내용"];
+    const rows = (result.results || []).map((row) => [
+      row.occurred_at, row.actor_id, row.actor_name, row.menu_key, row.action_type,
+      row.target_id, row.target_name, row.summary,
+    ]);
+    const csv = `\uFEFF${[header, ...rows].map((row) => row.map(escapeCsvCell).join(",")).join("\r\n")}`;
+    const date = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    return new Response(csv, { headers: {
+      ...corsHeaders, "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": `attachment; filename="activity-logs-${date}.csv"`,
+      "Cache-Control": "no-store",
+    } });
+  }
+
+  if (path !== "/activity-logs") return createJsonResponse({ success: false, message: "NOT_FOUND" }, 404, corsHeaders);
+  const requestedLimit = Number(url.searchParams.get("limit") || ACTIVITY_LOG_PAGE_SIZE);
+  const limit = Math.min(Math.max(Number.isInteger(requestedLimit) ? requestedLimit : ACTIVITY_LOG_PAGE_SIZE, 1), ACTIVITY_LOG_MAX_PAGE_SIZE);
+  const result = await env.ACTIVITY_LOG_DB.prepare(`
+    SELECT id, occurred_at, occurred_at_ms, actor_id, actor_name, actor_role,
+           menu_key, action_type, target_type, target_id, target_name, summary, details_json
+    FROM activity_logs ${query.where}
+    ORDER BY occurred_at_ms DESC, id DESC LIMIT ?
+  `).bind(...query.bindings, limit + 1).all();
+  const allRows = result.results || [];
+  const hasMore = allRows.length > limit;
+  const rows = allRows.slice(0, limit).map((row) => {
+    let details = {};
+    try { details = JSON.parse(row.details_json || "{}"); } catch {}
+    const { details_json, ...safeRow } = row;
+    return { ...safeRow, details };
+  });
+  const last = rows.at(-1);
+  return createJsonResponse({
+    success: true, logs: rows, hasMore,
+    nextCursor: hasMore && last ? { occurredAtMs: last.occurred_at_ms, id: last.id } : null,
+  }, 200, corsHeaders, { "Cache-Control": "no-store" });
+}
+
+async function cleanupActivityLogs(env) {
+  if (!env.ACTIVITY_LOG_DB) return;
+  const cutoff = Date.now() - ACTIVITY_LOG_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  await env.ACTIVITY_LOG_DB.prepare(`
+    DELETE FROM activity_logs WHERE id IN (
+      SELECT id FROM activity_logs WHERE occurred_at_ms < ? ORDER BY occurred_at_ms ASC LIMIT 5000
+    )
+  `).bind(cutoff).run();
 }
 
 function bytesToHex(bytes) {
@@ -786,6 +982,12 @@ async function handleInitialMenuMigration(request, env, path, corsHeaders) {
         backupId: body.backupId,
         collectionFingerprint: backup.collectionFingerprint,
       }));
+      await writeActivityLog(env, request, user, {
+        menuKey: "menuManagement", actionType: "SYSTEM_MAINTENANCE", targetType: "menu-migration",
+        targetId: body.backupId, targetName: "초기 메뉴 마이그레이션",
+        summary: "초기 메뉴 마이그레이션 백업 복구",
+        details: { menuCount: parseMenusText(backup.menusText).length },
+      });
       return createJsonResponse({
         success: true,
         recovered: true,
@@ -824,6 +1026,12 @@ async function handleInitialMenuMigration(request, env, path, corsHeaders) {
       const requiresDerivedRepair = Boolean(status.dirtyText || !status.lightText || !status.readyText);
       if (requiresDerivedRepair) {
         await writeInitialMenuMigrationDerivedData(env, status.list, imageCount);
+        await writeActivityLog(env, request, user, {
+          menuKey: "menuManagement", actionType: "SYSTEM_MAINTENANCE", targetType: "menu-migration",
+          targetId: "initial-defaults", targetName: "초기 메뉴 마이그레이션",
+          summary: "초기 메뉴 마이그레이션 파생 데이터 수동 복구",
+          details: { menuCount: status.menuCount },
+        });
       }
       return createJsonResponse({
         success: true,
@@ -901,6 +1109,12 @@ async function handleInitialMenuMigration(request, env, path, corsHeaders) {
       collectionFingerprint: updatedFingerprint,
       plansUnchanged,
     }));
+    await writeActivityLog(env, request, user, {
+      menuKey: "menuManagement", actionType: "SYSTEM_MAINTENANCE", targetType: "menu-migration",
+      targetId: backupId, targetName: "초기 메뉴 마이그레이션",
+      summary: `초기 메뉴 ${missingMenus.length}건 마이그레이션 적용`,
+      details: { addedCount: missingMenus.length, menuCount: updatedList.length, plansUnchanged },
+    });
     return createJsonResponse({
       success: true,
       addedCount: missingMenus.length,
@@ -1485,6 +1699,13 @@ async function handleManagementGoals(request, env, path, corsHeaders) {
     nextYears.sort((a, b) => b.year - a.year);
     await env.B2B_MEAL_DATA.put("management-goals:index", JSON.stringify(nextYears));
 
+    await writeActivityLog(env, request, user, {
+      menuKey: "managementGoals", actionType: existing ? "UPDATE" : "CREATE",
+      targetType: "management-goal", targetId: document.year, targetName: `${document.year}년 경영목표`,
+      summary: existing ? `${document.year}년 경영목표 수정` : `${document.year}년 경영목표 등록`,
+      details: { year: document.year, version: document.version },
+    });
+
     return createJsonResponse({ success: true, goal: document }, 200, corsHeaders);
   }
 
@@ -1507,7 +1728,18 @@ async function handleManagementGoals(request, env, path, corsHeaders) {
       return createJsonResponse({ success: false, message: "GOAL_NOT_FOUND" }, 400, corsHeaders);
     }
 
+    const previousSettings = parseManagementGoalsSettings(
+      await env.B2B_MEAL_DATA.get("management-goals:settings"),
+    );
     await env.B2B_MEAL_DATA.put("management-goals:settings", JSON.stringify({ activeYear: year }));
+    if (previousSettings.activeYear !== year) {
+      await writeActivityLog(env, request, user, {
+        menuKey: "managementGoals", actionType: "SET_ACTIVE_YEAR",
+        targetType: "management-goal", targetId: year, targetName: `${year}년 경영목표`,
+        summary: `활성 경영목표 연도를 ${year}년으로 변경`,
+        details: { from: previousSettings.activeYear, to: year },
+      });
+    }
     return createJsonResponse({ success: true, activeYear: year }, 200, corsHeaders);
   }
 
@@ -1528,11 +1760,18 @@ async function handleManagementGoals(request, env, path, corsHeaders) {
 }
 
 export default {
+  async scheduled(_controller, env) {
+    try {
+      await cleanupActivityLogs(env);
+    } catch (error) {
+      console.error("ACTIVITY_LOG_RETENTION_FAILED", { errorName: error?.name || "Error" });
+    }
+  },
   async fetch(request, env) {
     const corsHeaders = {
       "Access-Control-Allow-Origin": "*",
       "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-B2B-Activity-Type, X-Request-ID",
     };
 
     if (request.method === "OPTIONS") {
@@ -1575,6 +1814,10 @@ export default {
 
             loginStage = "CREATE_SESSION";
             const session = await createSession(env, user.id);
+            await writeActivityLog(env, request, user, {
+              menuKey: "auth", actionType: "LOGIN_SUCCESS", targetType: "session",
+              targetId: user.id, targetName: user.name, summary: "로그인 성공",
+            });
             loginStage = "BUILD_RESPONSE";
 
             return new Response(JSON.stringify({
@@ -1663,6 +1906,10 @@ export default {
         );
       }
 
+      if (path === "/activity-logs" || path === "/activity-logs/options" || path === "/activity-logs/export") {
+        return handleActivityLogs(request, env, url, path, corsHeaders);
+      }
+
       if (/^\/menus\/migrations\/initial-defaults\/(status|apply|recover)$/.test(path)) {
         return await handleInitialMenuMigration(request, env, path, corsHeaders);
       }
@@ -1711,7 +1958,22 @@ export default {
         if (request.method === "POST") {
           const newUser = await request.json();
           try {
+            const before = (await readUsers(env)).find((item) => String(item.id) === String(newUser.id));
             const user = await upsertUser(env, newUser);
+            const beforeSafe = getUserActivitySnapshot(before);
+            if (!beforeSafe || !valuesEqual(beforeSafe, getUserActivitySnapshot(user)) || Boolean(newUser.pw)) {
+              await writeActivityLog(env, request, currentUser, {
+                menuKey: "adminAccounts", actionType: before ? "UPDATE_ACCOUNT" : "CREATE_ACCOUNT",
+                targetType: "account", targetId: user.id, targetName: user.name,
+                summary: before ? `계정 ${user.id} 수정` : `계정 ${user.id} 생성`,
+                details: {
+                  roleChanged: Boolean(before && before.role !== user.role),
+                  permissionsChanged: Boolean(before && !valuesEqual(normalizeMenuPermissions(before.role, before.menuPermissions), user.menuPermissions)),
+                  activeChanged: Boolean(before && before.active !== user.active),
+                  passwordReset: Boolean(newUser.pw),
+                },
+              });
+            }
             return new Response(JSON.stringify({ success: true, id: user.id, user }), {
               headers: { ...corsHeaders, "Content-Type": "application/json" },
             });
@@ -1742,7 +2004,22 @@ export default {
           if (request.method === "POST") {
             const newUser = await request.json();
             try {
+              const before = (await readUsers(env)).find((item) => String(item.id) === String(newUser.id));
               const user = await upsertUser(env, newUser);
+              const beforeSafe = getUserActivitySnapshot(before);
+              if (!beforeSafe || !valuesEqual(beforeSafe, getUserActivitySnapshot(user)) || Boolean(newUser.pw)) {
+                await writeActivityLog(env, request, currentUser, {
+                  menuKey: "adminAccounts", actionType: before ? "UPDATE_ACCOUNT" : "CREATE_ACCOUNT",
+                  targetType: "account", targetId: user.id, targetName: user.name,
+                  summary: before ? `계정 ${user.id} 수정` : `계정 ${user.id} 생성`,
+                  details: {
+                    roleChanged: Boolean(before && before.role !== user.role),
+                    permissionsChanged: Boolean(before && !valuesEqual(normalizeMenuPermissions(before.role, before.menuPermissions), user.menuPermissions)),
+                    activeChanged: Boolean(before && before.active !== user.active),
+                    passwordReset: Boolean(newUser.pw),
+                  },
+                });
+              }
               return new Response(JSON.stringify({ success: true, id: user.id, user }), {
                 headers: { ...corsHeaders, "Content-Type": "application/json" },
               });
@@ -1786,6 +2063,13 @@ export default {
             const updatedUsers = users.filter((u) => String(u.id) !== String(id));
 
             await env.B2B_MEAL_DATA.put(storageKey, JSON.stringify(updatedUsers));
+            if (target) {
+              await writeActivityLog(env, request, currentUser, {
+                menuKey: "adminAccounts", actionType: "DELETE_ACCOUNT",
+                targetType: "account", targetId: target.id, targetName: target.name,
+                summary: `계정 ${target.id} 삭제`, details: { role: target.role },
+              });
+            }
 
             return new Response(
               JSON.stringify({
@@ -1861,11 +2145,20 @@ export default {
 
           if (request.method === "POST") {
             const products = await request.json();
+            const previousRaw = await env.B2B_MEAL_DATA.get(storageKey);
+            const previous = previousRaw ? JSON.parse(previousRaw) : defaultProducts;
 
             await env.B2B_MEAL_DATA.put(
               storageKey,
               JSON.stringify(products)
             );
+            if (!valuesEqual(previous, products)) {
+              await recordAuthenticatedActivity(env, request, {
+                menuKey: "sales", actionType: "BULK_UPDATE", targetType: "sales-products",
+                targetId: "all", targetName: "상품 목록", summary: `상품 목록 일괄 변경 (${products.length}건)`,
+                details: { beforeCount: previous.length, afterCount: products.length },
+              });
+            }
 
             return new Response(
               JSON.stringify({
@@ -1935,6 +2228,7 @@ if (path === "/sales-products/item") {
 
     const oldProduct =
       idx >= 0 ? products[idx] : {};
+    const productChanged = idx < 0 || Object.keys(newProduct).some((key) => !valuesEqual(oldProduct[key], newProduct[key]));
 
     const productData = {
       ...oldProduct,
@@ -1965,6 +2259,13 @@ if (path === "/sales-products/item") {
       storageKey,
       JSON.stringify(products)
     );
+    if (productChanged) {
+      await recordAuthenticatedActivity(env, request, {
+        menuKey: "sales", actionType: idx >= 0 ? "UPDATE" : "CREATE", targetType: "sales-product",
+        targetId: productId, targetName: productData.name,
+        summary: idx >= 0 ? `상품 ${productData.name} 수정` : `상품 ${productData.name} 등록`,
+      });
+    }
 
     return new Response(
       JSON.stringify({
@@ -2047,10 +2348,19 @@ if (path === "/sales-channels") {
       );
     }
 
+    const previousRaw = await env.B2B_MEAL_DATA.get(storageKey);
+    const previous = previousRaw ? JSON.parse(previousRaw) : defaultChannels;
     await env.B2B_MEAL_DATA.put(
       storageKey,
       JSON.stringify(channels)
     );
+    if (!valuesEqual(previous, channels)) {
+      await recordAuthenticatedActivity(env, request, {
+        menuKey: "sales", actionType: "BULK_UPDATE", targetType: "sales-channels",
+        targetId: "all", targetName: "판매 채널 목록", summary: `판매 채널 목록 일괄 변경 (${channels.length}건)`,
+        details: { beforeCount: previous.length, afterCount: channels.length },
+      });
+    }
 
     return new Response(
       JSON.stringify({
@@ -2149,6 +2459,7 @@ if (path === "/sales-channels/item") {
 
     const oldChannel =
       idx >= 0 ? channels[idx] : {};
+    const channelChanged = idx < 0 || Object.keys(newChannel).some((key) => !valuesEqual(oldChannel[key], newChannel[key]));
 
     const channelData = {
       ...oldChannel,
@@ -2188,6 +2499,13 @@ if (path === "/sales-channels/item") {
       storageKey,
       JSON.stringify(channels)
     );
+    if (channelChanged) {
+      await recordAuthenticatedActivity(env, request, {
+        menuKey: "sales", actionType: idx >= 0 ? "UPDATE" : "CREATE", targetType: "sales-channel",
+        targetId: channelId, targetName: channelData.name,
+        summary: idx >= 0 ? `판매 채널 ${channelData.name} 수정` : `판매 채널 ${channelData.name} 등록`,
+      });
+    }
 
     return new Response(
       JSON.stringify({
@@ -2291,12 +2609,19 @@ if (path === "/sales-channels/item") {
         }
 
         const updatedList = list.filter((item) => String(item?.id) !== String(menuId));
+        const deletedMenu = list[index];
         await env.B2B_MEAL_DATA.put(
           MENUS_DERIVED_DIRTY_KEY,
           JSON.stringify({ startedAt: new Date().toISOString(), reason: "menu-delete", menuId }),
         );
         await env.B2B_MEAL_DATA.put(MENUS_STORAGE_KEY, JSON.stringify(updatedList));
         await writeMenuDeletionDerivedData(env, updatedList, menuId);
+        await writeActivityLog(env, request, user, {
+          menuKey: "menuManagement", actionType: "PERMANENT_DELETE", targetType: "menu",
+          targetId: menuId, targetName: deletedMenu?.name || deletedMenu?.menuName || menuId,
+          summary: `메뉴 ${deletedMenu?.name || deletedMenu?.menuName || menuId} 영구삭제`,
+          details: { affectedPlanCount: usage.planCount || 0 },
+        });
         return createJsonResponse({
           success: true,
           deletedId: menuId,
@@ -2334,6 +2659,11 @@ if (path === "/sales-channels/item") {
 
         try {
           const result = await rebuildMenuDerivedData(env);
+          await writeActivityLog(env, request, user, {
+            menuKey: "menuManagement", actionType: "SYSTEM_MAINTENANCE", targetType: "menu-derived-data",
+            targetId: "all", targetName: "메뉴 파생 데이터", summary: "메뉴 파생 데이터 수동 재구축",
+            details: result,
+          });
           return createJsonResponse(
             { success: true, ...result },
             200,
@@ -2459,6 +2789,7 @@ if (path === "/sales-channels/item") {
           if (oldDataRaw) {
             list = JSON.parse(oldDataRaw);
           }
+          const previousList = JSON.parse(JSON.stringify(list));
 
           // 프론트에서 메뉴 전체 배열을 통째로 보내는 구조
           if (Array.isArray(newData)) {
@@ -2495,6 +2826,23 @@ if (path === "/sales-channels/item") {
             derivedSync = false;
           }
 
+          if (!valuesEqual(previousList, list)) {
+            if (Array.isArray(newData)) {
+              await recordAuthenticatedActivity(env, request, {
+                menuKey: "menuManagement", actionType: "BULK_UPDATE", targetType: "menus",
+                targetId: "all", targetName: "메뉴 목록", summary: `메뉴 목록 일괄 변경 (${list.length}건)`,
+                details: { beforeCount: previousList.length, afterCount: list.length },
+              });
+            } else {
+              const existed = previousList.some((item) => String(item?.id) === String(newData?.id));
+              await recordAuthenticatedActivity(env, request, {
+                menuKey: "menuManagement", actionType: existed ? "UPDATE" : "CREATE", targetType: "menu",
+                targetId: newData?.id, targetName: newData?.name || newData?.menuName || newData?.id,
+                summary: existed ? `메뉴 ${newData?.name || newData?.id} 수정` : `메뉴 ${newData?.name || newData?.id} 등록`,
+              });
+            }
+          }
+
           return new Response(JSON.stringify({
             success: true,
             count: list.length,
@@ -2527,6 +2875,7 @@ if (path === "/sales-channels/item") {
           }
 
           const idx = list.findIndex(item => String(item.id) === String(newItem.id));
+          const previousItem = idx >= 0 ? list[idx] : null;
           if (idx >= 0) {
             const existingItem = list[idx];
             const existingImage = getMenuImageSource(existingItem);
@@ -2579,6 +2928,14 @@ if (path === "/sales-channels/item") {
             derivedSync = false;
           }
 
+          if (!previousItem || !valuesEqual(previousItem, newItem)) {
+            await recordAuthenticatedActivity(env, request, {
+              menuKey: "menuManagement", actionType: previousItem ? "UPDATE" : "CREATE", targetType: "menu",
+              targetId: newItem.id, targetName: newItem.name || newItem.menuName || newItem.id,
+              summary: previousItem ? `메뉴 ${newItem.name || newItem.id} 수정` : `메뉴 ${newItem.name || newItem.id} 등록`,
+            });
+          }
+
           return new Response(JSON.stringify({
             success: true,
             id: newItem.id,
@@ -2615,6 +2972,7 @@ if (path === "/delivery-events") {
     }
 
     const idx = list.findIndex((item) => String(item.id) === String(newEvent.id));
+    const previousEvent = idx >= 0 ? list[idx] : null;
     if (idx >= 0) {
       list[idx] = newEvent;
     } else {
@@ -2622,6 +2980,14 @@ if (path === "/delivery-events") {
     }
 
     await env.B2B_MEAL_DATA.put(storageKey, JSON.stringify(list));
+    if (!previousEvent || !valuesEqual(previousEvent, newEvent)) {
+      await recordAuthenticatedActivity(env, request, {
+        menuKey: "calendar", actionType: previousEvent ? "UPDATE" : "CREATE", targetType: "delivery-event",
+        targetId: newEvent.id, targetName: newEvent.title || newEvent.name || newEvent.id,
+        summary: previousEvent ? `배송 일정 ${newEvent.title || newEvent.id} 수정` : `배송 일정 ${newEvent.title || newEvent.id} 등록`,
+        details: { startDate: newEvent.startDate, endDate: newEvent.endDate },
+      });
+    }
 
     return new Response(JSON.stringify({ success: true, id: newEvent.id }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -2648,6 +3014,7 @@ if (path === "/delivery-events/item") {
     }
 
     const idx = list.findIndex((item) => String(item.id) === String(newItem.id));
+    const previousItem = idx >= 0 ? list[idx] : null;
     if (idx >= 0) {
       list[idx] = newItem;
     } else {
@@ -2655,6 +3022,14 @@ if (path === "/delivery-events/item") {
     }
 
     await env.B2B_MEAL_DATA.put(storageKey, JSON.stringify(list));
+    if (!previousItem || !valuesEqual(previousItem, newItem)) {
+      await recordAuthenticatedActivity(env, request, {
+        menuKey: "calendar", actionType: previousItem ? "UPDATE" : "CREATE", targetType: "delivery-event",
+        targetId: newItem.id, targetName: newItem.title || newItem.name || newItem.id,
+        summary: previousItem ? `배송 일정 ${newItem.title || newItem.id} 수정` : `배송 일정 ${newItem.title || newItem.id} 등록`,
+        details: { startDate: newItem.startDate, endDate: newItem.endDate },
+      });
+    }
 
     return new Response(JSON.stringify({ success: true, id: newItem.id }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -2682,9 +3057,17 @@ if (path.startsWith("/delivery-events/")) {
     }
 
     const list = JSON.parse(oldDataRaw);
+    const deletedEvent = list.find((item) => String(item.id) === String(id));
     const updatedList = list.filter((item) => String(item.id) !== String(id));
 
     await env.B2B_MEAL_DATA.put(storageKey, JSON.stringify(updatedList));
+    if (deletedEvent) {
+      await recordAuthenticatedActivity(env, request, {
+        menuKey: "calendar", actionType: "DELETE", targetType: "delivery-event",
+        targetId: id, targetName: deletedEvent.title || deletedEvent.name || id,
+        summary: `배송 일정 ${deletedEvent.title || deletedEvent.name || id} 삭제`,
+      });
+    }
 
     return new Response(
       JSON.stringify({
@@ -2730,8 +3113,26 @@ if (path === "/blackgoat-sales") {
 
   if (request.method === "POST") {
     const newData = await request.json();
+    const previousRaw = await env.B2B_MEAL_DATA.get(storageKey);
+    const previousData = previousRaw ? JSON.parse(previousRaw) : null;
 
     await env.B2B_MEAL_DATA.put(storageKey, JSON.stringify(newData));
+    if (!valuesEqual(previousData, newData)) {
+      const requestedType = String(request.headers.get("X-B2B-Activity-Type") || "sales-update");
+      const activityType = SALES_ACTIVITY_TYPES.has(requestedType) ? requestedType : "sales-update";
+      const actionType = activityType === "sales-raw-import" ? "RAW_IMPORT" : activityType === "sales-note-update" ? "NOTE_UPDATE" : "UPDATE";
+      const summary = actionType === "RAW_IMPORT" ? "온라인 매출 RAW 업로드" : actionType === "NOTE_UPDATE" ? "온라인 매출 특이사항 변경" : "온라인 매출 데이터 수정";
+      await recordAuthenticatedActivity(env, request, {
+        menuKey: "sales", actionType, targetType: "sales-report",
+        targetId: newData?.productId || "all", targetName: newData?.productName || "온라인 매출",
+        summary,
+        details: {
+          activityType, productId: newData?.productId, channel: newData?.channel,
+          year: newData?.year, month: newData?.month, start: newData?.start, end: newData?.end,
+          rowCount: Array.isArray(newData?.dailyRows) ? newData.dailyRows.length : undefined,
+        },
+      });
+    }
 
     return new Response(
       JSON.stringify({
@@ -2809,6 +3210,8 @@ if (path === "/plans") {
     const id = String(newPlan.id || Date.now());
 
     newPlan.id = id;
+    const previousRaw = await env.B2B_MEAL_DATA.get(`plans:${id}`);
+    const previousPlan = previousRaw ? JSON.parse(previousRaw) : null;
 
     await env.B2B_MEAL_DATA.put(`plans:${id}`, JSON.stringify(newPlan));
 
@@ -2822,6 +3225,14 @@ if (path === "/plans") {
     }
 
     await env.B2B_MEAL_DATA.put(indexKey, JSON.stringify(ids));
+    if (!previousPlan || !valuesEqual(previousPlan, newPlan)) {
+      await recordAuthenticatedActivity(env, request, {
+        menuKey: previousPlan ? "mealManagement" : "mealCreate",
+        actionType: previousPlan ? "UPDATE" : "CREATE", targetType: "meal-plan",
+        targetId: id, targetName: newPlan.name || newPlan.title || newPlan.date || id,
+        summary: previousPlan ? `식단 ${newPlan.name || id} 수정` : `식단 ${newPlan.name || id} 저장`,
+      });
+    }
 
     return new Response(JSON.stringify({ success: true, id }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -2840,6 +3251,8 @@ if (path.startsWith("/plans/")) {
   const id = decodeURIComponent(path.split("/")[2] || "");
 
   if (request.method === "DELETE") {
+    const deletedRaw = await env.B2B_MEAL_DATA.get(`plans:${id}`);
+    const deletedPlan = deletedRaw ? JSON.parse(deletedRaw) : null;
     await env.B2B_MEAL_DATA.delete(`plans:${id}`);
 
     const indexRaw = await env.B2B_MEAL_DATA.get(indexKey);
@@ -2850,6 +3263,13 @@ if (path.startsWith("/plans/")) {
     const updatedIds = ids.filter((item) => String(item) !== String(id));
 
     await env.B2B_MEAL_DATA.put(indexKey, JSON.stringify(updatedIds));
+    if (deletedPlan) {
+      await recordAuthenticatedActivity(env, request, {
+        menuKey: "mealManagement", actionType: "DELETE", targetType: "meal-plan",
+        targetId: id, targetName: deletedPlan.name || deletedPlan.title || deletedPlan.date || id,
+        summary: `식단 ${deletedPlan.name || id} 삭제`,
+      });
+    }
 
     return new Response(
       JSON.stringify({

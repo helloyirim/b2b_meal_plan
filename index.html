@@ -11,6 +11,7 @@
       rel="stylesheet"
     />
     <link rel="stylesheet" href="css/management-goals.css" />
+    <link rel="stylesheet" href="css/admin-activity-logs.css" />
     <style>
       :root {
         --bg-body: #F5F5F7;
@@ -2596,6 +2597,9 @@
           >
             경영목표 관리
           </button>
+          <button type="button" id="adminTabActivityLogsButton" class="admin-tab-button" onclick="showAdminTab('activity-logs')">
+            활동 로그
+          </button>
         </div>
       
         <!-- 계정 관리 탭 -->
@@ -3023,6 +3027,23 @@
             </div>
           </div>
         </div>
+        <div id="adminTabActivityLogs" class="admin-tab-content">
+          <div class="admin-section-header">
+            <div class="admin-section-title">활동 로그</div>
+            <div class="admin-section-description">사용자별 업무 데이터 변경 이력을 조회합니다. 시간은 한국 시간으로 표시됩니다.</div>
+          </div>
+          <div class="activity-log-toolbar card">
+            <div class="field"><label for="activityLogFrom">시작일</label><input type="date" id="activityLogFrom" /></div>
+            <div class="field"><label for="activityLogTo">종료일</label><input type="date" id="activityLogTo" /></div>
+            <div class="field"><label for="activityLogActor">사용자</label><select id="activityLogActor"><option value="">전체</option></select></div>
+            <div class="field"><label for="activityLogMenu">메뉴</label><select id="activityLogMenu"><option value="">전체</option><option value="auth">로그인</option><option value="managementGoals">경영목표</option><option value="calendar">배송 캘린더</option><option value="sales">온라인 매출</option><option value="mealCreate">식단 저장</option><option value="mealManagement">식단 관리</option><option value="menuManagement">메뉴 관리</option><option value="adminAccounts">계정 관리</option></select></div>
+            <div class="field"><label for="activityLogAction">작업 유형</label><select id="activityLogAction"><option value="">전체</option><option value="LOGIN_SUCCESS">로그인 성공</option><option value="CREATE">등록</option><option value="UPDATE">수정</option><option value="DELETE">삭제</option><option value="PERMANENT_DELETE">영구삭제</option><option value="BULK_UPDATE">일괄 변경</option><option value="RAW_IMPORT">RAW 업로드</option><option value="NOTE_UPDATE">특이사항 변경</option><option value="SET_ACTIVE_YEAR">활성 연도 변경</option><option value="CREATE_ACCOUNT">계정 생성</option><option value="UPDATE_ACCOUNT">계정 수정</option><option value="DELETE_ACCOUNT">계정 삭제</option><option value="SYSTEM_MAINTENANCE">관리자 유지보수</option></select></div>
+            <div class="activity-log-actions"><button type="button" class="btn" onclick="loadActivityLogs(true)">조회</button><button type="button" class="btn btn-grey" onclick="resetActivityLogFilters()">초기화</button><button type="button" class="btn" onclick="downloadActivityLogsCsv()">CSV 다운로드</button></div>
+          </div>
+          <div id="activityLogStatus" class="activity-log-status" role="status"></div>
+          <div class="activity-log-table-wrap"><table class="activity-log-table"><thead><tr><th>일시</th><th>사용자</th><th>메뉴</th><th>작업 유형</th><th>대상</th><th>상세 내용</th></tr></thead><tbody id="activityLogList"></tbody></table></div>
+          <div class="activity-log-pagination"><button type="button" id="activityLogMoreButton" class="btn btn-grey" onclick="loadMoreActivityLogs()" hidden>다음 50건</button></div>
+        </div>
       </div>
 
     </main>
@@ -3048,6 +3069,7 @@
     <script src="js/sales-product-daily.js"></script>
     <script src="js/sales-channel-daily.js"></script>
     <script src="js/admin-sales-settings.js"></script>
+    <script src="js/admin-activity-logs.js"></script>
     <script src="js/app.js"></script>
   </body>
 </html>

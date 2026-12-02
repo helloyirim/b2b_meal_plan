@@ -648,13 +648,13 @@ test("연결된 전략이 있는 목표 영역 삭제를 차단한다", async ()
   assert.equal(vm.runInContext("adminManagementGoalDraft.targetAreas.length", context), 1);
 });
 
-test("기존 관리자 탭과 신규 세 번째 탭 전환 및 미저장 경고 훅을 유지한다", async () => {
+test("기존 관리자 탭과 활동 로그 네 번째 탭 전환 및 미저장 경고 훅을 유지한다", async () => {
   const { context, document } = createContext();
   [
-    "adminTabAccountButton", "adminTabSalesButton", "adminTabManagementGoalsButton",
+    "adminTabAccountButton", "adminTabSalesButton", "adminTabManagementGoalsButton", "adminTabActivityLogsButton",
   ].forEach((id) => document.register(id, "admin-tab-button"));
   document.getElementById("adminTabAccountButton").classList.add("active");
-  ["adminTabAccount", "adminTabSales", "adminTabManagementGoals"].forEach((id) => document.register(id, "admin-tab-content"));
+  ["adminTabAccount", "adminTabSales", "adminTabManagementGoals", "adminTabActivityLogs"].forEach((id) => document.register(id, "admin-tab-content"));
   document.getElementById("adminTabAccount").classList.add("active");
   context.renderAdminUsers = () => {};
   context.renderAdminSalesProducts = () => {};
@@ -662,11 +662,16 @@ test("기존 관리자 탭과 신규 세 번째 탭 전환 및 미저장 경고 
   context.getNextSalesChannelSortOrder = () => 1;
   context.isAdmin = () => true;
   context.initAdminManagementGoalsPage = () => { context.managementTabInitialized = true; };
+  context.initActivityLogsPage = () => { context.activityLogsInitialized = true; };
   context.canLeaveAdminManagementGoals = () => true;
   await loadScripts(context, "js/navigation.js");
   vm.runInContext("showAdminTab('management-goals')", context);
   assert.equal(document.getElementById("adminTabManagementGoals").classList.contains("active"), true);
   assert.equal(context.managementTabInitialized, true);
+  vm.runInContext("showAdminTab('activity-logs')", context);
+  assert.equal(document.getElementById("adminTabActivityLogs").classList.contains("active"), true);
+  assert.equal(context.activityLogsInitialized, true);
+  vm.runInContext("showAdminTab('management-goals')", context);
   context.canLeaveAdminManagementGoals = () => false;
   vm.runInContext("showAdminTab('account')", context);
   assert.equal(document.getElementById("adminTabManagementGoals").classList.contains("active"), true);

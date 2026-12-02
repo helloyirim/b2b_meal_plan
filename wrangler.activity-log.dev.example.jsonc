@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "b2b-meal-api-dev",
+  "main": "worker.dev.js/worker.management-goals.dev.js",
+  "compatibility_date": "2026-12-01",
+  "vars": { "APP_ENV": "development", "INITIAL_MENU_MIGRATION_ENABLED": "false" },
+  "kv_namespaces": [
+    { "binding": "B2B_MEAL_DATA", "id": "REPLACE_WITH_EXISTING_DEVELOPMENT_KV_NAMESPACE_ID" }
+  ],
+  "d1_databases": [
+    {
+      "binding": "ACTIVITY_LOG_DB",
+      "database_name": "b2b-activity-log-dev",
+      "database_id": "REPLACE_WITH_DEVELOPMENT_D1_DATABASE_ID",
+      "migrations_dir": "migrations/activity-log"
+    }
+  ],
+  "triggers": { "crons": ["15 18 * * *"] }
+}
