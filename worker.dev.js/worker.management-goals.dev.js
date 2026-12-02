@@ -65,6 +65,23 @@ function valuesEqual(left, right) {
   return JSON.stringify(normalizeForActivityComparison(left)) === JSON.stringify(normalizeForActivityComparison(right));
 }
 
+function getDeliveryActivityTarget(event, fallbackId) {
+  return event?.companyName || event?.eventName || event?.title || event?.name || fallbackId;
+}
+
+function formatDeliveryActivityDate(value) {
+  const match = String(value || "").match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!match) return "";
+  return `${Number(match[2])}/${Number(match[3])}`;
+}
+
+function buildDeliveryActivitySummary(event, actionLabel) {
+  const start = formatDeliveryActivityDate(event?.startDate);
+  const end = formatDeliveryActivityDate(event?.endDate);
+  const period = start && end && end !== start ? `${start}~${end}` : start || end;
+  return `${period ? `${period} ` : ""}배송 일정 ${actionLabel}`;
+}
+
 function getUserActivitySnapshot(user) {
   if (!user) return null;
   return {
@@ -1965,7 +1982,7 @@ export default {
               await writeActivityLog(env, request, currentUser, {
                 menuKey: "adminAccounts", actionType: before ? "UPDATE_ACCOUNT" : "CREATE_ACCOUNT",
                 targetType: "account", targetId: user.id, targetName: user.name,
-                summary: before ? `계정 ${user.id} 수정` : `계정 ${user.id} 생성`,
+                summary: before ? `계정 ${user.name || user.id} 수정` : `계정 ${user.name || user.id} 생성`,
                 details: {
                   roleChanged: Boolean(before && before.role !== user.role),
                   permissionsChanged: Boolean(before && !valuesEqual(normalizeMenuPermissions(before.role, before.menuPermissions), user.menuPermissions)),
@@ -2011,7 +2028,7 @@ export default {
                 await writeActivityLog(env, request, currentUser, {
                   menuKey: "adminAccounts", actionType: before ? "UPDATE_ACCOUNT" : "CREATE_ACCOUNT",
                   targetType: "account", targetId: user.id, targetName: user.name,
-                  summary: before ? `계정 ${user.id} 수정` : `계정 ${user.id} 생성`,
+                  summary: before ? `계정 ${user.name || user.id} 수정` : `계정 ${user.name || user.id} 생성`,
                   details: {
                     roleChanged: Boolean(before && before.role !== user.role),
                     permissionsChanged: Boolean(before && !valuesEqual(normalizeMenuPermissions(before.role, before.menuPermissions), user.menuPermissions)),
@@ -2067,7 +2084,7 @@ export default {
               await writeActivityLog(env, request, currentUser, {
                 menuKey: "adminAccounts", actionType: "DELETE_ACCOUNT",
                 targetType: "account", targetId: target.id, targetName: target.name,
-                summary: `계정 ${target.id} 삭제`, details: { role: target.role },
+                  summary: `계정 ${target.name || target.id} 삭제`, details: { role: target.role },
               });
             }
 
@@ -2262,8 +2279,8 @@ if (path === "/sales-products/item") {
     if (productChanged) {
       await recordAuthenticatedActivity(env, request, {
         menuKey: "sales", actionType: idx >= 0 ? "UPDATE" : "CREATE", targetType: "sales-product",
-        targetId: productId, targetName: productData.name,
-        summary: idx >= 0 ? `상품 ${productData.name} 수정` : `상품 ${productData.name} 등록`,
+        targetId: productId, targetName: productData.name || productData.productName || productId,
+        summary: idx >= 0 ? `상품 ${productData.name || productData.productName || productId} 수정` : `상품 ${productData.name || productData.productName || productId} 등록`,
       });
     }
 
@@ -2502,8 +2519,8 @@ if (path === "/sales-channels/item") {
     if (channelChanged) {
       await recordAuthenticatedActivity(env, request, {
         menuKey: "sales", actionType: idx >= 0 ? "UPDATE" : "CREATE", targetType: "sales-channel",
-        targetId: channelId, targetName: channelData.name,
-        summary: idx >= 0 ? `판매 채널 ${channelData.name} 수정` : `판매 채널 ${channelData.name} 등록`,
+        targetId: channelId, targetName: channelData.name || channelData.channelName || channelId,
+        summary: idx >= 0 ? `판매 채널 ${channelData.name || channelData.channelName || channelId} 수정` : `판매 채널 ${channelData.name || channelData.channelName || channelId} 등록`,
       });
     }
 
@@ -2838,7 +2855,7 @@ if (path === "/sales-channels/item") {
               await recordAuthenticatedActivity(env, request, {
                 menuKey: "menuManagement", actionType: existed ? "UPDATE" : "CREATE", targetType: "menu",
                 targetId: newData?.id, targetName: newData?.name || newData?.menuName || newData?.id,
-                summary: existed ? `메뉴 ${newData?.name || newData?.id} 수정` : `메뉴 ${newData?.name || newData?.id} 등록`,
+                summary: existed ? `메뉴 ${newData?.name || newData?.menuName || newData?.id} 수정` : `메뉴 ${newData?.name || newData?.menuName || newData?.id} 등록`,
               });
             }
           }
@@ -2932,7 +2949,7 @@ if (path === "/sales-channels/item") {
             await recordAuthenticatedActivity(env, request, {
               menuKey: "menuManagement", actionType: previousItem ? "UPDATE" : "CREATE", targetType: "menu",
               targetId: newItem.id, targetName: newItem.name || newItem.menuName || newItem.id,
-              summary: previousItem ? `메뉴 ${newItem.name || newItem.id} 수정` : `메뉴 ${newItem.name || newItem.id} 등록`,
+              summary: previousItem ? `메뉴 ${newItem.name || newItem.menuName || newItem.id} 수정` : `메뉴 ${newItem.name || newItem.menuName || newItem.id} 등록`,
             });
           }
 
@@ -2983,8 +3000,8 @@ if (path === "/delivery-events") {
     if (!previousEvent || !valuesEqual(previousEvent, newEvent)) {
       await recordAuthenticatedActivity(env, request, {
         menuKey: "calendar", actionType: previousEvent ? "UPDATE" : "CREATE", targetType: "delivery-event",
-        targetId: newEvent.id, targetName: newEvent.title || newEvent.name || newEvent.id,
-        summary: previousEvent ? `배송 일정 ${newEvent.title || newEvent.id} 수정` : `배송 일정 ${newEvent.title || newEvent.id} 등록`,
+        targetId: newEvent.id, targetName: getDeliveryActivityTarget(newEvent, newEvent.id),
+        summary: buildDeliveryActivitySummary(newEvent, previousEvent ? "수정" : "등록"),
         details: { startDate: newEvent.startDate, endDate: newEvent.endDate },
       });
     }
@@ -3025,8 +3042,8 @@ if (path === "/delivery-events/item") {
     if (!previousItem || !valuesEqual(previousItem, newItem)) {
       await recordAuthenticatedActivity(env, request, {
         menuKey: "calendar", actionType: previousItem ? "UPDATE" : "CREATE", targetType: "delivery-event",
-        targetId: newItem.id, targetName: newItem.title || newItem.name || newItem.id,
-        summary: previousItem ? `배송 일정 ${newItem.title || newItem.id} 수정` : `배송 일정 ${newItem.title || newItem.id} 등록`,
+        targetId: newItem.id, targetName: getDeliveryActivityTarget(newItem, newItem.id),
+        summary: buildDeliveryActivitySummary(newItem, previousItem ? "수정" : "등록"),
         details: { startDate: newItem.startDate, endDate: newItem.endDate },
       });
     }
@@ -3064,8 +3081,9 @@ if (path.startsWith("/delivery-events/")) {
     if (deletedEvent) {
       await recordAuthenticatedActivity(env, request, {
         menuKey: "calendar", actionType: "DELETE", targetType: "delivery-event",
-        targetId: id, targetName: deletedEvent.title || deletedEvent.name || id,
-        summary: `배송 일정 ${deletedEvent.title || deletedEvent.name || id} 삭제`,
+        targetId: id, targetName: getDeliveryActivityTarget(deletedEvent, id),
+        summary: buildDeliveryActivitySummary(deletedEvent, "삭제"),
+        details: { startDate: deletedEvent.startDate, endDate: deletedEvent.endDate },
       });
     }
 
@@ -3230,7 +3248,7 @@ if (path === "/plans") {
         menuKey: previousPlan ? "mealManagement" : "mealCreate",
         actionType: previousPlan ? "UPDATE" : "CREATE", targetType: "meal-plan",
         targetId: id, targetName: newPlan.name || newPlan.title || newPlan.date || id,
-        summary: previousPlan ? `식단 ${newPlan.name || id} 수정` : `식단 ${newPlan.name || id} 저장`,
+        summary: previousPlan ? `식단 ${newPlan.name || newPlan.title || newPlan.date || id} 수정` : `식단 ${newPlan.name || newPlan.title || newPlan.date || id} 저장`,
       });
     }
 
@@ -3267,7 +3285,7 @@ if (path.startsWith("/plans/")) {
       await recordAuthenticatedActivity(env, request, {
         menuKey: "mealManagement", actionType: "DELETE", targetType: "meal-plan",
         targetId: id, targetName: deletedPlan.name || deletedPlan.title || deletedPlan.date || id,
-        summary: `식단 ${deletedPlan.name || id} 삭제`,
+        summary: `식단 ${deletedPlan.name || deletedPlan.title || deletedPlan.date || id} 삭제`,
       });
     }
 

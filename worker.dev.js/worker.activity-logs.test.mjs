@@ -89,17 +89,47 @@ test("등록·수정·삭제는 실제 변경만 기록한다", async () => {
   const env = createEnv();
   const { data } = await login(env, "admin", "admin-password");
   env.ACTIVITY_LOG_DB.rows.length = 0;
-  const event = { id: "evt-1", title: "배송", startDate: "2026-12-02", endDate: "2026-12-02" };
+  const event = { id: "evt-1", companyName: "행복한밥상", eventName: "정기 급식", startDate: "2026-12-14", endDate: "2026-12-18" };
   assert.equal((await call(env, "/delivery-events/item", { method: "POST", body: event, token: data.token })).status, 200);
-  assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).action_type, "CREATE");
+  assert.deepEqual(
+    { action: env.ACTIVITY_LOG_DB.rows.at(-1).action_type, id: env.ACTIVITY_LOG_DB.rows.at(-1).target_id, name: env.ACTIVITY_LOG_DB.rows.at(-1).target_name, summary: env.ACTIVITY_LOG_DB.rows.at(-1).summary },
+    { action: "CREATE", id: "evt-1", name: "행복한밥상", summary: "12/14~12/18 배송 일정 등록" },
+  );
   const count = env.ACTIVITY_LOG_DB.rows.length;
   await call(env, "/delivery-events/item", { method: "POST", body: event, token: data.token });
   assert.equal(env.ACTIVITY_LOG_DB.rows.length, count);
+  await call(env, "/delivery-events/item", { method: "POST", body: { ...event, endDate: "2026-12-19" }, token: data.token });
+  assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).target_name, "행복한밥상");
+  assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).summary, "12/14~12/19 배송 일정 수정");
   await call(env, "/delivery-events/evt-1", { method: "DELETE", token: data.token });
   assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).action_type, "DELETE");
+  assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).target_id, "evt-1");
+  assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).target_name, "행복한밥상");
+  assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).summary, "12/14~12/19 배송 일정 삭제");
+  assert.deepEqual(JSON.parse(env.ACTIVITY_LOG_DB.rows.at(-1).details_json), { startDate: "2026-12-14", endDate: "2026-12-19" });
   const afterDelete = env.ACTIVITY_LOG_DB.rows.length;
   await call(env, "/delivery-events/evt-1", { method: "DELETE", token: data.token });
   assert.equal(env.ACTIVITY_LOG_DB.rows.length, afterDelete);
+});
+
+test("배송 일정 대상은 단체명·일정명·고유 ID 순으로 대체하고 기존 저장 API도 같은 형식을 사용한다", async () => {
+  const env = createEnv();
+  const { data } = await login(env, "admin", "admin-password");
+  env.ACTIVITY_LOG_DB.rows.length = 0;
+
+  await call(env, "/delivery-events", {
+    method: "POST", token: data.token,
+    body: { id: "evt-legacy", eventName: "송년 행사", startDate: "2026-12-24" },
+  });
+  assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).target_name, "송년 행사");
+  assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).summary, "12/24 배송 일정 등록");
+
+  await call(env, "/delivery-events/item", {
+    method: "POST", token: data.token,
+    body: { id: "evt-only", startDate: "2026-12-25" },
+  });
+  assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).target_name, "evt-only");
+  assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).summary, "12/25 배송 일정 등록");
 });
 
 test("RAW·일반 수정·특이사항을 헤더 allowlist로 구분한다", async () => {
@@ -134,6 +164,8 @@ test("계정·상품·식단 변경을 대상별로 기록하고 조회·권한 
     body: { id: "new-user", name: "신규 사용자", role: "USER", pw: "temporary-secret" },
   });
   assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).action_type, "CREATE_ACCOUNT");
+  assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).target_name, "신규 사용자");
+  assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).summary, "계정 신규 사용자 생성");
   assert.doesNotMatch(env.ACTIVITY_LOG_DB.rows.at(-1).details_json, /temporary-secret/);
 
   await call(env, "/sales-products/item", {
@@ -141,6 +173,8 @@ test("계정·상품·식단 변경을 대상별로 기록하고 조회·권한 
     body: { id: "product-1", name: "상품 1", group: "테스트", active: true },
   });
   assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).target_type, "sales-product");
+  assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).target_name, "상품 1");
+  assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).summary, "상품 상품 1 등록");
 
   await call(env, "/plans", {
     method: "POST", token: admin.data.token,
@@ -148,8 +182,10 @@ test("계정·상품·식단 변경을 대상별로 기록하고 조회·권한 
   });
   assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).action_type, "CREATE");
   assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).target_type, "meal-plan");
+  assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).summary, "식단 12월 식단 저장");
   await call(env, "/plans/plan-1", { method: "DELETE", token: admin.data.token });
   assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).action_type, "DELETE");
+  assert.equal(env.ACTIVITY_LOG_DB.rows.at(-1).summary, "식단 12월 식단 삭제");
 });
 
 test("ADMIN만 조회·CSV 다운로드할 수 있고 CSV 수식을 무력화한다", async () => {
