@@ -29,7 +29,7 @@ async function apiGet(path = "") {
   return response.json();
 }
 
-async function apiPost(path = "", body = {}) {
+async function apiPost(path = "", body = {}, options = {}) {
   const url = `${API_URL}${path}`;
 
   console.log("[API POST 요청]", {
@@ -41,6 +41,7 @@ async function apiPost(path = "", body = {}) {
   const response = await fetch(url, {
     method: "POST",
     headers: createAuthenticatedApiHeaders({
+      ...(options.headers || {}),
       "Content-Type": "application/json",
     }),
     body: JSON.stringify(body),
@@ -74,6 +75,18 @@ async function apiPost(path = "", body = {}) {
       message: responseText,
     };
   }
+}
+
+async function apiDownload(path = "") {
+  const response = await fetch(`${API_URL}${path}`, {
+    headers: createAuthenticatedApiHeaders(),
+  });
+  if (!response.ok) {
+    const error = new Error(`다운로드 실패: ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
+  return response.blob();
 }
 
 async function apiDelete(path = "") {

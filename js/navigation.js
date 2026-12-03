@@ -107,6 +107,8 @@
         const managementGoalsContent = document.getElementById(
           "adminTabManagementGoals"
         );
+        const activityLogsButton = document.getElementById("adminTabActivityLogsButton");
+        const activityLogsContent = document.getElementById("adminTabActivityLogs");
 
         if (
           !accountButton ||
@@ -114,7 +116,9 @@
           !managementGoalsButton ||
           !accountContent ||
           !salesContent ||
-          !managementGoalsContent
+          !managementGoalsContent ||
+          !activityLogsButton ||
+          !activityLogsContent
         ) {
           return;
         }
@@ -129,10 +133,11 @@
 
         const isSalesTab = tabName === "sales";
         const isManagementGoalsTab = tabName === "management-goals";
+        const isActivityLogsTab = tabName === "activity-logs";
 
         accountButton.classList.toggle(
           "active",
-          !isSalesTab && !isManagementGoalsTab
+          !isSalesTab && !isManagementGoalsTab && !isActivityLogsTab
         );
 
         salesButton.classList.toggle(
@@ -144,10 +149,11 @@
           "active",
           isManagementGoalsTab
         );
+        activityLogsButton.classList.toggle("active", isActivityLogsTab);
 
         accountContent.classList.toggle(
           "active",
-          !isSalesTab && !isManagementGoalsTab
+          !isSalesTab && !isManagementGoalsTab && !isActivityLogsTab
         );
 
         salesContent.classList.toggle(
@@ -159,6 +165,7 @@
           "active",
           isManagementGoalsTab
         );
+        activityLogsContent.classList.toggle("active", isActivityLogsTab);
 
         if (isSalesTab) {
           renderAdminSalesProducts();
@@ -182,6 +189,8 @@
           }
         } else if (isManagementGoalsTab) {
           initAdminManagementGoalsPage();
+        } else if (isActivityLogsTab) {
+          initActivityLogsPage();
         } else {
           renderAdminUsers();
         }
